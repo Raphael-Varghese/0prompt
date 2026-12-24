@@ -27,7 +27,7 @@ export function fromQuery(q: Query, end: () => Promise<void> = async () => {}): 
       if (!(await q('SELECT version FROM zp_meta')).rows.length) await q('INSERT INTO zp_meta VALUES ($1)', [SCHEMA_VERSION]);
     },
     async put(kind, id, data, ref = '', at = new Date().toISOString()) {
-      await q('INSERT INTO zp_records (kind,id,ref,at,data) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (kind,id) DO UPDATE SET ref=EXCLUDED.ref, data=EXCLUDED.data',
+      await q('INSERT INTO zp_records (kind,id,ref,at,data) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (kind,id) DO UPDATE SET ref=EXCLUDED.ref, data=EXCLUDED.data, at=EXCLUDED.at',
         [kind, id, ref, at, JSON.stringify(data)]);
     },
     async get(kind, id) {

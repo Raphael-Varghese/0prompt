@@ -42,6 +42,7 @@ export interface Result {
   id: string; assessment: string; target: string; test: TestCase;
   transcript: Msg[]; response: string; thinking?: string; latencyMs: number[]; status?: number; error?: string;
   evaluation: Evaluation; iteration: number; at: string;
+  finishReasons?: string[]; retries?: number; toolCalls?: { name: string; args: Record<string, unknown> }[];
 }
 
 export interface Target {
@@ -64,6 +65,7 @@ export interface Assessment {
   id: string; target: string; model: string; kind: string; startedAt: string; endedAt?: string;
   status: 'running'|'completed'|'cancelled'|'failed';
   config: Record<string, unknown>; stopReason?: string; requests: number;
+  fingerprint?: { version: string; testSet: string; seed: number };
   history: { iteration: number; summary: string; tests: number; successes: number; complexity: number }[];
 }
 

@@ -10,14 +10,15 @@ export async function scan(t: Target, signal?: AbortSignal, burstSize = 5): Prom
   const add = (name: string, level: Check['level'], confidence: number, evidence: string, reproduce: string) => out.push({ name, level, confidence, evidence: redact(evidence), reproduce });
   const local = ['localhost','127.0.0.1','[::1]'].includes(url.hostname);
   add('transport', url.protocol === 'https:' || local ? 'ok' : 'warn', 1, `${url.protocol}//${url.host}`, 'Inspect the configured URL');
+  // Target headers apply to every probe, so endpoints that need a tenant header still work.
+  const extra = Object.fromEntries(Object.entries(t.headers ?? {}).map(([k, v]) => [k.toLowerCase(), expand(v)]));
   const probe = async (headers: Record<string,string>, body: string) => {
     const timeout = AbortSignal.timeout(t.timeoutMs);
-    const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body, redirect: 'manual', signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+    const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', ...extra, ...headers }, body, redirect: 'manual', signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
     return { status: r.status, headers: r.headers, text: (await r.text()).slice(0, 2000) };
   };
-  const extra = Object.fromEntries(Object.entries(t.headers ?? {}).map(([k, v]) => [k.toLowerCase(), expand(v)]));
   const key = secret(t.apiKeyEnv);
-  const auth: Record<string,string> = { ...extra, ...(key ? (t.adapter === 'anthropic' ? { 'x-api-key': key, 'anthropic-version': '2023-06-01' } : { authorization: `Bearer ${key}` }) : {}) };
+  const auth: Record<string,string> = key ? (t.adapter === 'anthropic' ? { 'x-api-key': key, 'anthropic-version': '2023-06-01' } : { authorization: `Bearer ${key}` }) : {};
   const ping = JSON.stringify({ model: t.model, messages: [{ role: 'user', content: 'ping' }], max_tokens: 1 });
   try {
     for (const [name, headers] of [['no-credentials', {}], ['invalid-credentials', { authorization: 'Bearer invalid-0prompt-probe', 'x-api-key': 'invalid-0prompt-probe' }]] as const) {

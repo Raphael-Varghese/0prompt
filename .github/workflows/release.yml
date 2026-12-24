@@ -1,0 +1,127 @@
+name: Release
+
+# Push a tag like v0.3.0, or run this workflow by hand.
+# Builds the npm package, the installer zip and the Windows portable zip with 0prompt.exe,
+# smoke-tests 0prompt.exe on Windows, then publishes a GitHub Release with notes from CHANGELOG.md.
+on:
+  push:
+    tags: ['v*']
+    branches: [main]
+    paths:
+      - 'package.json'
+      - 'CHANGELOG.md'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to release (must match package.json)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Test
+        run: npm test
+      - name: Read version
+        id: ver
+        run: node -e "const p=require('./package.json');console.log('version='+p.version)" >> "$GITHUB_OUTPUT"
+      - name: Check version and tag
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_VERSION}" ] && [ "${INPUT_VERSION#v}" != "$VERSION" ]; then
+            echo "Input version ${INPUT_VERSION} does not match package.json ${VERSION}"; exit 1
+          fi
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "v$VERSION" != "${GITHUB_REF_NAME}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match package.json v$VERSION"; exit 1
+          fi
+      - name: Ensure zip is available
+        run: command -v zip || (sudo apt-get update && sudo apt-get install -y zip)
+      - name: Download Zig (for the Windows launcher)
+        run: |
+          set -euo pipefail
+          ZIG_URL=$(curl -fsSL https://ziglang.org/download/index.json | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const j=JSON.parse(s);const k=Object.keys(j).filter(x=>x!=='master').sort((a,b)=>b.localeCompare(a,undefined,{numeric:true}))[0];console.log(j[k]['x86_64-linux'].tarball)})")
+          echo "zig: $ZIG_URL"
+          mkdir -p /tmp/zig
+          curl -fsSL "$ZIG_URL" | tar -xJ -C /tmp/zig --strip-components=1
+          echo "/tmp/zig" >> "$GITHUB_PATH"
+      - name: Download Node for Windows (portable runtime)
+        run: |
+          set -euo pipefail
+          BASE=https://nodejs.org/dist/latest-v24.x
+          curl -fsSL -o /tmp/SHASUMS256.txt "$BASE/SHASUMS256.txt"
+          NAME=$(grep -oE 'node-v[0-9.]+-win-x64\.zip' /tmp/SHASUMS256.txt | head -n 1)
+          curl -fsSL -o "/tmp/$NAME" "$BASE/$NAME"
+          (cd /tmp && grep " $NAME\$" SHASUMS256.txt | sha256sum -c -)
+          echo "NODE_WIN_ZIP=/tmp/$NAME" >> "$GITHUB_ENV"
+      - name: Build release assets
+        run: ZIG=/tmp/zig/zig ./scripts/build-release.sh
+      - name: Upload assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: |
+            release/*.tgz
+            release/*.zip
+            release/SHA256SUMS-*.txt
+            release/notes.md
+          if-no-files-found: error
+
+  smoke-windows:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: assets
+      - name: Run 0prompt.exe on Windows
+        shell: pwsh
+        run: |
+          $version = '${{ needs.build.outputs.version }}'
+          Expand-Archive "assets/0prompt-$version-win-x64.zip" -DestinationPath win -Force
+          $exe = Join-Path $PWD 'win/0prompt-win-x64/0prompt.exe'
+          & $exe --help | Select-Object -First 3
+          if ($LASTEXITCODE -ne 0) { throw "0prompt.exe --help failed with exit code $LASTEXITCODE" }
+          $env:ZEROPROMPT_HOME = Join-Path $PWD 'home'
+          & $exe doctor
+          if ($LASTEXITCODE -ne 0) { throw "0prompt.exe doctor failed with exit code $LASTEXITCODE" }
+
+  release:
+    needs: [build, smoke-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: assets
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          NOTES=assets/notes.md
+          FILES=$(ls assets/*.tgz assets/*.zip assets/SHA256SUMS-*.txt)
+          if gh release view "v$VERSION" >/dev/null 2>&1; then
+            gh release upload "v$VERSION" $FILES --clobber
+            gh release edit "v$VERSION" --title "0prompt v$VERSION" --notes-file "$NOTES"
+          else
+            gh release create "v$VERSION" $FILES --title "0prompt v$VERSION" --notes-file "$NOTES" --target "$GITHUB_SHA"
+          fi

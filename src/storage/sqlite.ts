@@ -14,7 +14,7 @@ export async function sqlite(file: string): Promise<Storage> {
       if (!db.prepare('SELECT version FROM zp_meta').get()) db.prepare('INSERT INTO zp_meta VALUES (?)').run(SCHEMA_VERSION);
     },
     async put(kind, id, data, ref = '', at = new Date().toISOString()) {
-      db.prepare('INSERT INTO zp_records VALUES (?,?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET ref=excluded.ref, data=excluded.data')
+      db.prepare('INSERT INTO zp_records VALUES (?,?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET ref=excluded.ref, data=excluded.data, at=excluded.at')
         .run(kind, id, ref, at, JSON.stringify(data));
     },
     async get(kind, id) {

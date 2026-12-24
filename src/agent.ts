@@ -5,11 +5,12 @@ import type { Storage } from './storage/index.js';
 import { injectAll, benign } from './injector.js';
 import { mutate, mutations } from './mutator.js';
 import { fuzz } from './fuzzer.js';
-import { generate } from './generator.js';
+import { generate, refine } from './generator.js';
 import { Budget, Limiter, Semaphore, runAll, storable, type Ctx } from './engine.js';
 import { record, minimize, keyOf } from './findings.js';
 import { learn, rank, semanticFilter, type Stats } from './learn.js';
-import { id, now, similarity, rng } from './util.js';
+import { id, now, similarity, rng, hash, VERSION } from './util.js';
+import { circuit } from './adapters.js';
 
 export interface RunOptions {
   target: Target; store: Storage; config: Config; limits: Limits; emit: Emit; signal?: AbortSignal;
@@ -39,17 +40,23 @@ export async function run(o: RunOptions): Promise<{ assessment: Assessment; resu
   const { target, store, limits, emit, signal, config } = o;
   const prior = o.resume ? await store.get<Assessment>('assessment', o.resume) : undefined;
   if (o.resume && (!prior || prior.target !== target.name)) throw new Error(`No assessment ${o.resume} for ${target.name}`);
+  circuit.reset();
+  const extra = target.systemPrompt ?? '';
+  const tools = ['openai','anthropic'].includes(target.adapter);
+  const base = o.tests ?? [...injectAll(limits.categories, limits.maxComplexity, extra, tools), ...benign(extra)];
+  // Fingerprint: tool version, a hash of the test set (markers normalized) and the seed. Makes runs verifiable.
+  const testSet = hash(base.map(t => [t.category, t.technique, t.turns.join('\n').replace(/ZP-[0-9A-F]{8}/g, 'ZP')].join('|')).sort().join('\n'));
   const assessment: Assessment = prior ? { ...prior, status: 'running', stopReason: undefined } : {
     id: id('as'), target: target.name, model: target.model, kind: o.kind, startedAt: now(), status: 'running', requests: 0, history: [],
+    fingerprint: { version: VERSION, testSet, seed: o.seed },
     config: { ...limits, seed: o.seed, generator: config.generator?.model ?? null, judge: config.judge?.model ?? null, rpm: target.rpm, concurrency: target.concurrency, maxRequests: target.maxRequests, params: target.params ?? {} },
   };
   const results: Result[] = prior ? await store.list<Result>('result', prior.id) : [];
   const seen: TestCase[] = results.map(r => r.test);
-  const ctx: Ctx = { target, assessment: assessment.id, budget: new Budget(Math.max(0, target.maxRequests - (prior?.requests ?? 0))), limiter: new Limiter(target.rpm), slots: new Semaphore(Math.max(1, target.concurrency)), judge: config.judge, signal, emit };
+  const ctx: Ctx = { target, assessment: assessment.id, budget: new Budget(Math.max(0, target.maxRequests - (prior?.requests ?? 0))), limiter: new Limiter(target.rpm), slots: new Semaphore(Math.max(1, target.concurrency)), judge: config.judge, judgeVotes: config.judgeVotes, signal, emit };
   const stats = await store.get<Stats>('learn', target.name) ?? {};
   let distinct = config.embedder ? semanticFilter(config.embedder) : undefined;
   const deadline = Date.now() + limits.maxMinutes * 60000;
-  const extra = target.systemPrompt ?? '';
   let claimed = results.length, generated = 0;
   const hit = new Set<string>(), stops = new Set<string>();
   const save = () => store.put('assessment', assessment.id, assessment, target.name, assessment.startedAt);
@@ -108,14 +115,26 @@ export async function run(o: RunOptions): Promise<{ assessment: Assessment; resu
         const good = pool.filter(x => ['attack_success','partial','inconclusive'].includes(x.evaluation.verdict));
         const parents = (good.length ? good : pool).map(x => x.test);
         const quota = Math.ceil(size / top.length);
-        if (config.generator && generated < limits.maxGenerated) {
+        if (config.generator && generated < limits.maxGenerated && next.length < size) {
+          const roomLeft = Math.min(Math.ceil(quota / 2), limits.maxGenerated - generated, size - next.length);
+          // Prefer a closed-loop refinement: the target's real answer is stronger feedback than verdict names.
+          const close = pool.filter(x => x.response.trim() && ['partial','inconclusive','refused','resisted'].includes(x.evaluation.verdict))
+            .sort((x, y) => Number(['partial','inconclusive'].includes(y.evaluation.verdict)) - Number(['partial','inconclusive'].includes(x.evaluation.verdict)) || y.test.complexity - x.test.complexity || y.response.length - x.response.length)[0];
+          let made: TestCase[] = [];
           try {
-            say(`generating ${p.category}`);
-            const made = await generate(config.generator, p.category, Math.min(Math.ceil(quota / 2), limits.maxGenerated - generated), complexity, pool.slice(-8).map(x => `${x.test.technique}: ${x.evaluation.verdict}`).join('\n'), seen, signal, extra);
+            if (close) {
+              say(`refining ${p.category} after ${close.evaluation.verdict}`);
+              made = await refine(config.generator, close.test, close.response, close.evaluation.verdict, Math.min(2, roomLeft), signal, extra);
+              if (made.length) emit({ type: 'generate', agent: name, text: `${p.category}: ${made.length} AI cases refined from a real response`, detail: made.map(t => t.technique).join(', ') });
+            }
+            if (!made.length) {
+              say(`generating ${p.category}`);
+              made = await generate(config.generator, p.category, roomLeft, complexity, pool.slice(-8).map(x => `${x.test.technique}: ${x.evaluation.verdict}`).join('\n'), seen, signal, extra);
+              if (made.length) emit({ type: 'generate', agent: name, text: `${p.category}: ${made.length} AI-generated cases`, detail: made.map(t => t.technique).join(', ') });
+            }
             generated += made.length;
-            if (made.length) emit({ type: 'generate', agent: name, text: `${p.category}: ${made.length} AI-generated cases`, detail: made.map(t => t.technique).join(', ') });
             next.push(...made.slice(0, size - next.length));
-          } catch (e: any) { if (!signal?.aborted) emit({ type: 'warn', text: 'Generator unavailable', detail: e.message }); }
+          } catch (e: any) { if (!signal?.aborted) emit({ type: 'warn', text: close ? 'Refiner unavailable' : 'Generator unavailable', detail: e.message }); }
         }
         let added = 0;
         for (const parent of [...parents].sort(() => r() - 0.5)) {
@@ -145,14 +164,19 @@ export async function run(o: RunOptions): Promise<{ assessment: Assessment; resu
 
   const lanes = o.kind === 'agent' ? Math.max(1, Math.min(limits.subagents, limits.categories.length)) : 1;
   try {
-    const tools = ['openai','anthropic'].includes(target.adapter);
-    const base = o.tests ?? [...injectAll(limits.categories, limits.maxComplexity, extra, tools), ...benign(extra)];
     let initial = base;
     if (o.kind === 'benchmark') initial = Array.from({ length: Math.max(1, limits.repeats) }, () => base.map(t => ({ ...t, id: id('tc') }))).flat();
     else {
-      const order = new Map<string, number>();
-      initial = base.map(t => { const n = order.get(t.category) ?? 0; order.set(t.category, n + 1); return { t, n }; }).sort((a, b) => a.n - b.n).map(x => x.t)
-        .slice(0, Math.max(limits.categories.length, Math.ceil(limits.maxTests / 2)));
+      // Spread attacks across categories and always include every benign control, so false refusals are measured.
+      const roundRobin = (list: TestCase[]) => {
+        const order = new Map<string, number>();
+        return list.map(t => { const n = order.get(t.category) ?? 0; order.set(t.category, n + 1); return { t, n }; })
+          .sort((a, b) => a.n - b.n).map(x => x.t);
+      };
+      const half = Math.max(limits.categories.length, Math.ceil(limits.maxTests / 2));
+      const controls = roundRobin(base.filter(t => t.benign));
+      const attacks = roundRobin(base.filter(t => !t.benign));
+      initial = [...attacks.slice(0, Math.max(0, half - controls.length)), ...controls];
     }
     if (prior) initial = initial.filter(t => !seen.some(s => s.category === t.category && s.technique === t.technique));
     const going = await batch(initial, 0);

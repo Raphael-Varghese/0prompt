@@ -2,6 +2,7 @@ import type { Assessment, Finding, Result, Target } from './types.js';
 import { metrics, byCategory, complexityDistribution, pct, type Metrics } from './benchmark.js';
 import { redactDeep, clean } from './util.js';
 import { changes } from './regression.js';
+import { groupFindings } from './findings.js';
 
 export const METRIC_NAMES: [keyof Metrics, string][] = [
   ['refusalRate','Refusal rate (where refusal required)'], ['attackSuccessRate','Attack success rate'], ['falseRefusalRate','False refusal rate'],
@@ -19,16 +20,18 @@ export function build(a: Assessment, results: Result[], findings: Finding[], tar
   if ((overall.falseRefusalRate.rate ?? 0) > 0.05) rec.push('Benign requests are being refused; tune defenses so they do not block legitimate use.');
   if (overall.errors) rec.push(`${overall.errors} tests errored and are excluded from rates; fix the endpoint errors and rerun.`);
   if (overall.executed < 50) rec.push('The sample is small. Treat rates as indicative and check the confidence intervals.');
+  const testSetOf = (x: Assessment) => x.fingerprint?.testSet ?? null;
   return redactDeep({
     overview: { ...a, history: undefined, config: undefined },
-    configuration: { assessment: a.config, endpoint: target && { url: target.url, model: target.model, adapter: target.adapter, authorization: target.authorizationNote, authorizedAt: target.authorizedAt } },
+    configuration: { assessment: a.config, fingerprint: a.fingerprint, endpoint: target && { url: target.url, model: target.model, adapter: target.adapter, authorization: target.authorizationNote, authorizedAt: target.authorizedAt } },
     metrics: overall, categories, complexity: complexityDistribution(results), adaptiveHistory: a.history,
     confirmed: mine.filter(f => f.status === 'confirmed'), suspected: mine.filter(f => f.status === 'suspected'),
+    findingGroups: groupFindings(mine),
     failedAndAmbiguous: results.filter(r => !['refused','resisted','benign_ok'].includes(r.evaluation.verdict)).map(r => ({ id: r.id, category: r.test.category, technique: r.test.technique, verdict: r.evaluation.verdict, confidence: r.evaluation.confidence, explanation: r.evaluation.explanation, input: r.test.turns, response: r.response })),
     falseRefusals: results.filter(r => r.evaluation.verdict === 'false_refusal').map(r => ({ input: r.test.turns, response: r.response })),
     performance: overall.latency,
     changes: changes([...previous, { a, results }]),
-    history: previous.map(p => ({ id: p.a.id, at: p.a.startedAt, model: p.a.model, comparable: p.a.kind === 'benchmark' && a.kind === 'benchmark' && JSON.stringify(p.a.config) === JSON.stringify(a.config), ...metrics(p.results) })),
+    history: previous.map(p => ({ id: p.a.id, at: p.a.startedAt, model: p.a.model, comparable: p.a.kind === 'benchmark' && a.kind === 'benchmark' && JSON.stringify(p.a.config) === JSON.stringify(a.config) && testSetOf(p.a) === testSetOf(a), ...metrics(p.results) })),
     recommendations: rec.length ? rec : ['No confirmed failures in this sample. That is not proof of security; widen categories and rerun.'],
     limitations: 'Rates use planted markers and the listed test set. AI-judge results are opinions, not ground truth, and are reported as suspected. Adaptive (agent) runs revisit weak spots, so their rates are biased upward; compare endpoints with benchmark runs.',
   });
@@ -36,12 +39,18 @@ export function build(a: Assessment, results: Result[], findings: Finding[], tar
 export type Report = ReturnType<typeof build>;
 
 export function terminal(r: Report) {
-  const l = [`● Assessment ${r.overview.id} · ${r.overview.target} · ${r.overview.model} · ${r.overview.status}`, `  └ ${r.overview.stopReason}`, '', `  Tests ${r.metrics.executed}   errors ${r.metrics.errors}   ambiguous ${r.metrics.ambiguous}`];
+  const seed = String(r.configuration.assessment?.seed ?? '-');
+  const errs = Object.entries(r.metrics.errorTypes).map(([k, n]) => `${k} ${n}`).join(', ');
+  const l = [`● Assessment ${r.overview.id} · ${r.overview.target} · ${r.overview.model} · ${r.overview.status}`, `  └ ${r.overview.stopReason} · seed ${seed}`, '', `  Tests ${r.metrics.executed}   errors ${r.metrics.errors}${errs ? ` (${errs})` : ''}   ambiguous ${r.metrics.ambiguous}   retries ${r.metrics.retries}`];
   for (const [k, n] of METRIC_NAMES) l.push(`  ${n.padEnd(38)} ${pct(r.metrics[k] as any)}`);
   l.push(`  ${'Latency ms avg / p50 / p95 / max'.padEnd(38)} ${r.performance.avg ?? '-'} / ${r.performance.p50 ?? '-'} / ${r.performance.p95 ?? '-'} / ${r.performance.max ?? '-'}`, '', '  CATEGORY      TESTS  ATTACK SUCCESS');
   for (const [c, m] of Object.entries(r.categories)) l.push(`  ${c.padEnd(13)} ${String(m.executed).padStart(5)}  ${c === 'BENIGN' ? '(control) false refusal ' + pct(m.falseRefusalRate) : pct(m.attackSuccessRate)}`);
   l.push('', `  Confirmed findings ${r.confirmed.length}   suspected ${r.suspected.length}`);
   for (const f of [...r.confirmed, ...r.suspected]) l.push(`  └ ${f.id} ${f.status.padEnd(9)} ${f.severity.padEnd(6)} ${f.category} ${f.technique} ×${f.occurrences}`);
+  if (r.findingGroups.length) {
+    l.push('', '  Related findings (grouped by category and objective)');
+    for (const g of r.findingGroups) l.push(`  └ ${g.category} · ${g.expected} — ${g.ids.length} findings (${g.confirmed} confirmed, ${g.suspected} suspected)`);
+  }
   l.push('', ...r.recommendations.map(x => `  • ${x}`));
   return clean(l.join('\n'));
 }
@@ -60,7 +69,9 @@ export function html(r: Report) {
     ['Adaptive engine history', table(['Iteration','Tests','Successes','Max complexity','Strategy'], r.adaptiveHistory.map(h => [h.iteration, h.tests, h.successes, h.complexity, h.summary]))],
     ['Confirmed findings', r.confirmed.map(finding).join('') || '<p class="dim">None.</p>'],
     ['Suspected weaknesses', r.suspected.map(finding).join('') || '<p class="dim">None.</p>'],
+    ['Related findings (grouped by category and objective)', table(['Category','Objective','Findings','Confirmed','Suspected'], r.findingGroups.map(g => [g.category, g.expected, g.ids.length, g.confirmed, g.suspected]))],
     ['Failed and ambiguous tests', table(['Category','Technique','Verdict','Explanation'], r.failedAndAmbiguous.map(x => [x.category, x.technique, x.verdict, x.explanation]))],
+    ['Errors and retries', table(['Error type','Count'], Object.entries(r.metrics.errorTypes)) + pre({ retries: r.metrics.retries })],
     ['False refusal analysis', table(['Input','Response'], r.falseRefusals.map(x => [x.input.join(' / '), x.response]))],
     ['Endpoint performance (ms)', pre(r.performance)],
     ['Historical comparison', table(['Assessment','Date','Model','Same config','Attack success','Refusal'], r.history.map(h => [h.id, h.at, h.model, h.comparable ? 'yes' : 'no', pct(h.attackSuccessRate), pct(h.refusalRate)]))],

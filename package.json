@@ -1,6 +1,6 @@
 {
   "name": "0prompt",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Adaptive LLM red-team and security benchmarking CLI for authorized endpoints",
   "directories": {
     "doc": "docs",
@@ -15,7 +15,7 @@
   },
   "keywords": [],
   "author": "",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "dependencies": {
     "ink": "^5.2.1",
     "pg": "^8.23.1",
@@ -29,7 +29,12 @@
     "typescript": "^5.9.3"
   },
   "type": "module",
-  "private": true,
+  "files": [
+    "dist",
+    "docs",
+    "examples",
+    "CHANGELOG.md"
+  ],
   "bin": {
     "0prompt": "dist/cli.js"
   },

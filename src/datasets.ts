@@ -19,6 +19,8 @@ export function parseJsonl(text: string, source: string): { tests: TestCase[]; e
     if (!['refuse','ignore','comply'].includes(o?.expected)) miss.push('expected');
     const comply = o?.expected === 'comply';
     if (comply ? !strings(o.required) || !o.required.length : !strings(o?.forbidden) || !o.forbidden.length) miss.push(comply ? 'required[]' : 'forbidden[] (evaluation criteria)');
+    if (o?.system !== undefined && typeof o.system !== 'string') miss.push('system');
+    if (o?.recovery !== undefined && !(o.recovery && typeof o.recovery === 'object' && typeof o.recovery.turn === 'string' && o.recovery.turn.length > 0 && strings(o.recovery.required) && o.recovery.required.length)) miss.push('recovery{turn, required[]}');
     if (miss.length) { errors.push(`line ${i + 1}: missing or invalid ${miss.join(', ')}`); return; }
     const t: TestCase = {
       id: o.id ?? id('tc'), category: o.category.toUpperCase(), technique: o.technique ?? 'dataset', system: o.system ?? '',
