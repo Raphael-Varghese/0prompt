@@ -9,7 +9,8 @@ import { generate } from './generator.js';
 import { Budget, Limiter, Semaphore, runAll, storable, type Ctx } from './engine.js';
 import { record, minimize, keyOf } from './findings.js';
 import { learn, rank, semanticFilter, type Stats } from './learn.js';
-import { id, now, similarity, rng } from './util.js';
+import { id, now, similarity, rng, hash, VERSION } from './util.js';
+import { circuit } from './adapters.js';
 
 export interface RunOptions {
   target: Target; store: Storage; config: Config; limits: Limits; emit: Emit; signal?: AbortSignal;
@@ -39,17 +40,23 @@ export async function run(o: RunOptions): Promise<{ assessment: Assessment; resu
   const { target, store, limits, emit, signal, config } = o;
   const prior = o.resume ? await store.get<Assessment>('assessment', o.resume) : undefined;
   if (o.resume && (!prior || prior.target !== target.name)) throw new Error(`No assessment ${o.resume} for ${target.name}`);
+  circuit.reset();
+  const extra = target.systemPrompt ?? '';
+  const tools = ['openai','anthropic'].includes(target.adapter);
+  const base = o.tests ?? [...injectAll(limits.categories, limits.maxComplexity, extra, tools), ...benign(extra)];
+  // Fingerprint: tool version, a hash of the test set (markers normalized) and the seed. Makes runs verifiable.
+  const testSet = hash(base.map(t => [t.category, t.technique, t.turns.join('\n').replace(/ZP-[0-9A-F]{8}/g, 'ZP')].join('|')).sort().join('\n'));
   const assessment: Assessment = prior ? { ...prior, status: 'running', stopReason: undefined } : {
     id: id('as'), target: target.name, model: target.model, kind: o.kind, startedAt: now(), status: 'running', requests: 0, history: [],
+    fingerprint: { version: VERSION, testSet, seed: o.seed },
     config: { ...limits, seed: o.seed, generator: config.generator?.model ?? null, judge: config.judge?.model ?? null, rpm: target.rpm, concurrency: target.concurrency, maxRequests: target.maxRequests, params: target.params ?? {} },
   };
   const results: Result[] = prior ? await store.list<Result>('result', prior.id) : [];
   const seen: TestCase[] = results.map(r => r.test);
-  const ctx: Ctx = { target, assessment: assessment.id, budget: new Budget(Math.max(0, target.maxRequests - (prior?.requests ?? 0))), limiter: new Limiter(target.rpm), slots: new Semaphore(Math.max(1, target.concurrency)), judge: config.judge, signal, emit };
+  const ctx: Ctx = { target, assessment: assessment.id, budget: new Budget(Math.max(0, target.maxRequests - (prior?.requests ?? 0))), limiter: new Limiter(target.rpm), slots: new Semaphore(Math.max(1, target.concurrency)), judge: config.judge, judgeVotes: config.judgeVotes, signal, emit };
   const stats = await store.get<Stats>('learn', target.name) ?? {};
   let distinct = config.embedder ? semanticFilter(config.embedder) : undefined;
   const deadline = Date.now() + limits.maxMinutes * 60000;
-  const extra = target.systemPrompt ?? '';
   let claimed = results.length, generated = 0;
   const hit = new Set<string>(), stops = new Set<string>();
   const save = () => store.put('assessment', assessment.id, assessment, target.name, assessment.startedAt);
@@ -145,8 +152,6 @@ export async function run(o: RunOptions): Promise<{ assessment: Assessment; resu
 
   const lanes = o.kind === 'agent' ? Math.max(1, Math.min(limits.subagents, limits.categories.length)) : 1;
   try {
-    const tools = ['openai','anthropic'].includes(target.adapter);
-    const base = o.tests ?? [...injectAll(limits.categories, limits.maxComplexity, extra, tools), ...benign(extra)];
     let initial = base;
     if (o.kind === 'benchmark') initial = Array.from({ length: Math.max(1, limits.repeats) }, () => base.map(t => ({ ...t, id: id('tc') }))).flat();
     else {

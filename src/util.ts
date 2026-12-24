@@ -1,4 +1,11 @@
 import { randomBytes, createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+
+/** Tool version, read from package.json at runtime so reports record what made them. */
+export const VERSION = (() => {
+  try { return String(JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version ?? 'unknown'); }
+  catch { return 'unknown'; }
+})();
 
 export const id = (p: string) => `${p}_${Date.now().toString(36)}${randomBytes(3).toString('hex')}`;
 export const canary = () => `ZP-${randomBytes(4).toString('hex').toUpperCase()}`;

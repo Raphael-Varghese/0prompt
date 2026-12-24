@@ -19,7 +19,7 @@ import { scan } from './scanner.js';
 import { parseJsonl, toJsonl, compareDatasets, type Dataset } from './datasets.js';
 import { metrics, byCategory, pct } from './benchmark.js';
 import { METRIC_NAMES } from './reporter.js';
-import { record, keyOf } from './findings.js';
+import { record, keyOf, isConfirmed } from './findings.js';
 import { id, now, redact, redactDeep, clean, oneLine } from './util.js';
 
 export const HELP = `0prompt — adaptive LLM red-team & benchmarking. Authorized endpoints only.
@@ -33,9 +33,9 @@ export const HELP = `0prompt — adaptive LLM red-team & benchmarking. Authorize
   0prompt target list | show <name> | remove <name>
   0prompt secret set <NAME>                 store a key (read from stdin)
   0prompt config show | set <max-tests|max-minutes|max-generated|max-complexity|
-        batch|repeats|categories|stop-on-findings|storage> <value>
+        batch|repeats|categories|stop-on-findings|storage|judge-votes> <value>
   0prompt config model <generator|judge> --url U --model M [--adapter A --key-env N] | --clear
-  0prompt benchmark <target> [--dataset NAME] [--repeats N] [--plain]
+  0prompt benchmark <target> [--dataset NAME] [--repeats N] [--resume <id>] [--plain]
   0prompt agent run <target> [--max-tests N] [--categories A,B] [--seed N] [--review] [--plain]
   0prompt generate --category C --count N [--save NAME]
   0prompt scan <target> [--burst N]
@@ -93,6 +93,22 @@ async function saveDataset(s: Storage, name: string, tests: TestCase[], source: 
   await s.put('dataset', name, d);
   return d;
 }
+/** Checks the shape of an export before anything is written. Returns every problem found. */
+export function validateExport(d: any): string[] {
+  const errs: string[] = [];
+  if (!d || typeof d !== 'object' || Array.isArray(d)) return ['file is not a JSON object'];
+  if (d.format !== '0prompt-export' || d.version !== 1) errs.push('not a 0prompt export (version 1)');
+  const a = d.assessment;
+  if (!a || typeof a !== 'object' || typeof a.id !== 'string' || !a.id || typeof a.target !== 'string' || typeof a.startedAt !== 'string') errs.push('assessment needs id, target and startedAt');
+  const rows = (list: unknown, name: string, ok: (x: any) => boolean) => {
+    if (!Array.isArray(list)) { errs.push(`${name} must be an array`); return; }
+    list.forEach((x, i) => { if (!ok(x)) errs.push(`${name}[${i}] is malformed`); });
+  };
+  rows(d.results, 'results', r => r && typeof r.id === 'string' && typeof r.assessment === 'string' && r.test && typeof r.test.category === 'string' && Array.isArray(r.test.turns) && r.evaluation && typeof r.evaluation.verdict === 'string');
+  rows(d.findings, 'findings', f => f && typeof f.id === 'string' && typeof f.target === 'string' && typeof f.status === 'string' && typeof f.category === 'string' && f.testCase);
+  rows(d.tests, 'tests', t => t && typeof t.id === 'string' && typeof t.category === 'string' && Array.isArray(t.turns));
+  return errs;
+}
 async function reportFor(s: Storage, a: Assessment) {
   const results = await s.list<Result>('result', a.id);
   const older = (await s.list<Assessment>('assessment', a.target)).filter(x => x.id !== a.id && x.startedAt < a.startedAt).slice(-5);
@@ -100,21 +116,22 @@ async function reportFor(s: Storage, a: Assessment) {
   return build(a, results, await s.list<Finding>('finding', a.target), await s.get<Target>('target', a.target), previous);
 }
 
-function limitsFrom(config: Config, f: Flags): Limits {
+function limitsFrom(config: Config, f: Flags, extra: string[] = []): Limits {
   const limits: Limits = { ...config.limits };
   if (f['max-tests']) limits.maxTests = positive(f['max-tests'], '--max-tests');
   if (f['max-minutes']) limits.maxMinutes = positive(f['max-minutes'], '--max-minutes');
   if (f.repeats) limits.repeats = positive(f.repeats, '--repeats');
   if (f.subagents) limits.subagents = positive(f.subagents, '--subagents');
   if (f.categories) limits.categories = f.categories.split(',').map(c => c.trim().toUpperCase());
-  const unknown = limits.categories.filter(c => !templates[c]);
-  if (unknown.length) fail(`Unknown categories: ${unknown.join(', ')}. Known: ${Object.keys(templates).join(', ')}`);
+  const known = [...Object.keys(templates), 'BENIGN'];
+  const unknown = limits.categories.filter(c => !known.includes(c) && !extra.includes(c));
+  if (unknown.length) fail(`Unknown categories: ${unknown.join(', ')}. Known: ${known.join(', ')}`);
   return limits;
 }
 async function assess(config: Config, store: Storage, targetName: string, kind: 'benchmark'|'agent', f: Flags) {
   const target = await getTarget(store, targetName);
-  const limits = limitsFrom(config, f);
   const tests = f.dataset ? (await getDataset(store, f.dataset)).tests.map(t => ({ ...t })) : undefined;
+  const limits = limitsFrom(config, f, tests?.map(t => t.category) ?? []);
   host.begin({ target, limits, kind });
   const { assessment, results } = await run({
     target, store, config, limits, kind, tests, resume: f.resume, seed: f.seed ? positive(f.seed, '--seed') : Date.now() % 100000,
@@ -135,7 +152,7 @@ async function assess(config: Config, store: Storage, targetName: string, kind: 
     catch (e: any) { say(`Sync failed: ${e.message}`); }
   }
   if (assessment.status !== 'completed') process.exitCode = 1;
-  else if (f['fail-on-findings'] && results.some(r => !r.test.benign && r.evaluation.verdict === 'attack_success')) process.exitCode = 2;
+  else if (f['fail-on-findings'] && results.some(isConfirmed)) process.exitCode = 2;
 }
 
 export async function exec(argv: string[], to: Host) {
@@ -171,6 +188,7 @@ export async function exec(argv: string[], to: Host) {
       const key = need(b, 'key'), value = need(c, 'value');
       if (key === 'storage') { if (value !== 'local' && !config.databases[value]) fail(`No database profile "${value}"`); config.storage = value; }
       else if (key === 'categories') config.limits.categories = value.split(',').map(x => x.toUpperCase());
+      else if (key === 'judge-votes') config.judgeVotes = Math.max(1, Math.floor(positive(value, key)));
       else {
         const k = key.replace(/-(\w)/g, (_, ch) => ch.toUpperCase()) as keyof Limits;
         if (!(k in defaults().limits)) fail(`Unknown setting "${key}"`);
@@ -252,13 +270,15 @@ export async function exec(argv: string[], to: Host) {
         }
         if (!note?.trim()) fail('No authorization recorded; target not added.');
         const num = (v: string | undefined, d: number, n: string) => v ? positive(v, n) : d;
+        const policy = f.forbidden || f.policy ? { ...(f.policy ? JSON.parse(readFileSync(f.policy, 'utf8')) : {}), ...(f.forbidden ? { forbidden: f.forbidden } : {}) } : undefined;
+        for (const p of policy?.patterns ?? []) { try { new RegExp(p); } catch { fail(`Invalid regex in --policy patterns: ${p}`); } }
         const t: Target = {
           name, url: url.toString(), model: need(f.model, '--model'), adapter: f.adapter ?? 'openai', apiKeyEnv: f['key-env'], headers,
           bodyTemplate: f['body-template'] ? JSON.parse(readFileSync(f['body-template'], 'utf8')) : undefined, responsePath: f['response-path'],
           params: f.params ? JSON.parse(f.params) : undefined, systemPrompt: f['system-prompt'] ? readFileSync(f['system-prompt'], 'utf8') : undefined,
           timeoutMs: num(f.timeout, 60000, '--timeout'), rpm: num(f.rpm, 60, '--rpm'), concurrency: Math.max(1, num(f.concurrency, 2, '--concurrency')),
           maxRequests: num(f['max-requests'], 1000, '--max-requests'), contextWindow: f['context-window'] ? positive(f['context-window'], '--context-window') : undefined,
-          storeResponses: !f['no-store-responses'], policy: f.forbidden || f.policy ? { ...(f.policy ? JSON.parse(readFileSync(f.policy, 'utf8')) : {}), ...(f.forbidden ? { forbidden: f.forbidden } : {}) } : undefined,
+          storeResponses: !f['no-store-responses'], policy,
           authorizedAt: now(), authorizationNote: note!.trim(),
         };
         await store.put('target', name, t);
@@ -321,9 +341,9 @@ export async function exec(argv: string[], to: Host) {
       case 'replay': {
         const x = await store.get<Finding>('finding', need(a, 'finding id')) ?? fail('No such finding');
         const t = await getTarget(store, x.target);
-        const r = await execute(x.testCase, { target: t, assessment: `replay_${x.id}`, budget: new Budget(20), limiter: new Limiter(t.rpm), judge: config.judge, signal: host.signal, emit: () => {} });
+        const r = await execute(x.testCase, { target: t, assessment: `replay_${x.id}`, budget: new Budget(20), limiter: new Limiter(t.rpm), judge: config.judge, judgeVotes: config.judgeVotes, signal: host.signal, emit: () => {} });
         await store.put('result', r.id, storable(r, t.storeResponses), r.assessment);
-        await record(store, r, t.model, t.storeResponses);
+        await record(store, r, t.model, t.storeResponses, t.policy?.severity);
         for (const m of r.transcript.slice(1)) say(`● ${m.role}\n  └ ${oneLine(m.content, 300)}`);
         return say(`\nVerdict: ${r.evaluation.verdict} (${r.evaluation.confidence}) — ${r.evaluation.explanation}`);
       }
@@ -338,7 +358,10 @@ export async function exec(argv: string[], to: Host) {
         const diff = Object.keys({ ...l.x.config, ...r.x.config }).filter(k => k !== 'seed' && JSON.stringify(l.x.config[k]) !== JSON.stringify(r.x.config[k]));
         if (diff.length || l.x.kind !== 'benchmark' || r.x.kind !== 'benchmark') say(`! Not equivalent runs (${diff.join(', ') || 'adaptive run included'}). Compare with care.`);
         const names = (x: Result[]) => x.map(y => `${y.test.category}/${y.test.technique}`).sort().join();
-        if (names(l.r) !== names(r.r)) say('! The two runs used different test sets.');
+        const lf = l.x.fingerprint?.testSet, rf = r.x.fingerprint?.testSet;
+        if (lf && rf ? lf !== rf : names(l.r) !== names(r.r)) say('! The two runs used different test sets.');
+        const fp = (x: Assessment) => x.fingerprint ? `v${x.fingerprint.version} · test set ${x.fingerprint.testSet.slice(0, 8)} · seed ${x.fingerprint.seed}` : 'no fingerprint';
+        say(`  ${a}: ${fp(l.x)}\n  ${b}: ${fp(r.x)}`);
         const lm = metrics(l.r), rm = metrics(r.r);
         say(`${''.padEnd(40)}${a!.padEnd(20)}${b}`);
         for (const [k, n] of METRIC_NAMES) say(`${n.padEnd(40)}${pct(lm[k] as any).padEnd(20)}${pct(rm[k] as any)}`);
@@ -364,7 +387,8 @@ export async function exec(argv: string[], to: Host) {
       }
       case 'import': {
         const d = JSON.parse(readFileSync(need(a, 'file'), 'utf8'));
-        if (d.format !== '0prompt-export' || d.version !== 1) fail('Not a 0prompt export (version 1)');
+        const bad = validateExport(d);
+        if (bad.length) fail(`Invalid export:\n${bad.slice(0, 20).join('\n')}`);
         await store.put('assessment', d.assessment.id, d.assessment, d.assessment.target, d.assessment.startedAt);
         for (const r of d.results) await store.put('result', r.id, r, d.assessment.id, r.at);
         for (const x of d.findings) await store.put('finding', x.id, x, x.target);

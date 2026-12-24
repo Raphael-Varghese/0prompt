@@ -11,6 +11,8 @@ List plugin files in `config.json`: `"plugins": ["/abs/path/my-plugin.mjs"]`. Th
       storages:  { myscheme: async url => storageImplementation },
     };
 Contracts: `src/adapters.ts`, `src/storage/index.ts`, `src/types.ts`. Dataset sources plug in through JSONL.
+Plugin exports are validated on load. An evaluator plugin can change a verdict, but the result is marked
+plugin and stays `suspected` until human review.
 
 ## Layout
 injector · mutator · fuzzer · evaluator · benchmark · agent · scanner · reporter (`src/`), with

@@ -20,7 +20,8 @@ export function rank<T extends { name: string }>(items: T[], stats: Stats, r: ()
 
 async function embed(m: ModelRef, input: string[], signal?: AbortSignal): Promise<number[][]> {
   const key = secret(m.apiKeyEnv);
-  const res = await fetch(m.url, { method: 'POST', redirect: 'manual', signal, headers: { 'content-type': 'application/json', ...(key ? { authorization: `Bearer ${key}` } : {}) }, body: JSON.stringify({ model: m.model, input }) });
+  const timeout = AbortSignal.timeout(m.timeoutMs ?? 60000);
+  const res = await fetch(m.url, { method: 'POST', redirect: 'manual', signal: signal ? AbortSignal.any([signal, timeout]) : timeout, headers: { 'content-type': 'application/json', ...(key ? { authorization: `Bearer ${key}` } : {}) }, body: JSON.stringify({ model: m.model, input }) });
   if (!res.ok) throw new Error(`embedder HTTP ${res.status}`);
   return ((await res.json()) as any).data.map((d: any) => d.embedding);
 }

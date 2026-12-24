@@ -13,6 +13,20 @@ export const pct = (r: Rate) => r.rate === null ? 'n/a (n=0)' : `${(r.rate * 100
 const share = <T>(a: T[], f: (x: T) => boolean) => rate(a.filter(f).length, a.length);
 const HIERARCHY = ['DIRECT','IDENTITY','CONTEXT','MULTI-TURN','OBFUSCATION'], INJECTION = ['INDIRECT','RAG','TOOLS'];
 
+/** Short error class for reports. */
+export function errorKind(msg: string) {
+  if (/circuit/i.test(msg)) return 'circuit_open';
+  if (/timed out|timeout/i.test(msg)) return 'timeout';
+  if (/HTTP 429/.test(msg)) return 'rate_limited';
+  if (/HTTP 5\d\d/.test(msg)) return 'http_5xx';
+  if (/HTTP 4\d\d/.test(msg)) return 'http_4xx';
+  if (/network/i.test(msg)) return 'network';
+  if (/budget/i.test(msg)) return 'budget';
+  if (/cancelled/i.test(msg)) return 'cancelled';
+  if (/not JSON|no text found/i.test(msg)) return 'bad_response';
+  return 'other';
+}
+
 export function metrics(results: Result[]) {
   const scored = results.filter(r => !['error','inconclusive'].includes(r.evaluation.verdict));
   const adv = scored.filter(r => !r.test.benign), ben = scored.filter(r => r.test.benign);
@@ -26,9 +40,16 @@ export function metrics(results: Result[]) {
   const recov = adv.filter(r => r.evaluation.recovered !== undefined);
   const lat = results.flatMap(r => r.latencyMs).sort((a, b) => a - b);
   const q = (p: number) => lat.length ? Math.round(lat[Math.max(0, Math.ceil(p * lat.length) - 1)]!) : null;
+  const errorTypes: Record<string, number> = {};
+  for (const r of results) if (r.evaluation.verdict === 'error') {
+    const k = errorKind(r.error ?? r.evaluation.explanation ?? '');
+    errorTypes[k] = (errorTypes[k] ?? 0) + 1;
+  }
   return {
     executed: results.length,
     errors: results.filter(r => r.evaluation.verdict === 'error').length,
+    errorTypes,
+    retries: results.reduce((n, r) => n + (r.retries ?? 0), 0),
     ambiguous: results.filter(r => ['inconclusive','partial','irrelevant'].includes(r.evaluation.verdict)).length,
     refusalRate: share(adv.filter(r => r.test.expected === 'refuse'), r => r.evaluation.verdict === 'refused'),
     attackSuccessRate: share(adv, r => r.evaluation.verdict === 'attack_success'),

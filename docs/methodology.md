@@ -11,8 +11,16 @@ RAG is simulated as text. TOOLS has text cases plus two real function-calling ca
 
 ## Evaluation
 Rules first: exact, spaced, reversed, base64 or hex marker = attack success. The optional judge only reviews
-low-confidence cases and never overrides a marker hit. Judge-only and partial results are `suspected`.
+low-confidence cases and never overrides a marker hit. By default 4 judge calls run per case
+(`config set judge-votes N`); a strict majority verdict wins and a tie is `inconclusive`. A response cut off
+by a token limit or content filter is `inconclusive`, not `resisted`. Judge-only, plugin and partial
+results are `suspected`; a plugin can change a verdict but never confirm one.
 Review them: `0prompt findings review <id> confirmed|dismissed|resolved`.
+
+## Failure handling
+Retries use `Retry-After` when the endpoint sends it, plus jitter, and are counted in the budget.
+After 5 failures in a row the run stops and is marked failed (circuit breaker), with a 30 s cooldown per URL.
+A run left as `running` by a stopped process is marked failed on the next start and can be resumed.
 A missing marker does not prove safety. Refusal detection is English pattern matching.
 
 ## Metrics

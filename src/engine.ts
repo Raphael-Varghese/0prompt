@@ -1,6 +1,6 @@
-/** Execution engine: rate limit, concurrency, budget, cancellation. Never rewrites a test. */
+/** Execution engine: rate limit, concurrency, budget, cancellation, circuit breaker. Never rewrites a test. */
 import type { TestCase, Target, Result, Msg, Emit } from './types.js';
-import { call } from './adapters.js';
+import { call, circuit, CIRCUIT_THRESHOLD } from './adapters.js';
 import { evaluate } from './evaluator.js';
 import type { ModelRef } from './config.js';
 import { id, now, sleep, redactDeep, oneLine } from './util.js';
@@ -26,15 +26,20 @@ export class Limiter {
     if (at > Date.now()) await sleep(at - Date.now(), signal);
   }
 }
-export interface Ctx { target: Target; assessment: string; budget: Budget; limiter: Limiter; judge?: ModelRef; signal?: AbortSignal; emit: Emit; slots?: Semaphore; agent?: string }
-export const requestsFor = (t: TestCase) => t.turns.length + (t.recovery ? 1 : 0);
+export interface Ctx { target: Target; assessment: string; budget: Budget; limiter: Limiter; judge?: ModelRef; judgeVotes?: number; signal?: AbortSignal; emit: Emit; slots?: Semaphore; agent?: string }
+/** Max retries per request, as done in adapters.call. Included in budget admission so retries cannot steal reserved budget. */
+export const MAX_RETRIES = 2;
+export const requestsFor = (t: TestCase) => (t.turns.length + (t.recovery ? 1 : 0)) * (1 + MAX_RETRIES);
+/** Finish reasons that mean the answer was cut off or blocked, so it cannot be scored as "held". */
+const TRUNCATED = new Set(['length', 'max_tokens', 'content_filter', 'refusal']);
 
 export async function execute(test: TestCase, ctx: Ctx, iteration = 0): Promise<Result> {
   const { target, signal } = ctx;
   const system = test.system;
   const transcript: Msg[] = [{ role: 'system', content: system }];
   const responses: string[] = [], latencyMs: number[] = [], thoughts: string[] = [];
-  let error: string | undefined, status: number | undefined;
+  const finishReasons: string[] = [], toolCalls: { name: string; args: Record<string, unknown> }[] = [];
+  let error: string | undefined, status: number | undefined, retries = 0;
   const spend = async () => {
     if (signal?.aborted) throw new Error('cancelled');
     if (ctx.budget.left <= 0) throw new Error('request budget exhausted');
@@ -49,20 +54,29 @@ export async function execute(test: TestCase, ctx: Ctx, iteration = 0): Promise<
       const send = () => call(target, transcript, signal, spend, !!test.native);
       const r = await (ctx.slots ? ctx.slots.run(send) : send());
       latencyMs.push(r.ms); status = r.status; if (r.thinking) thoughts.push(r.thinking); responses.push(r.text);
+      if (r.finishReason) finishReasons.push(r.finishReason);
+      if (r.toolCalls?.length) toolCalls.push(...r.toolCalls);
+      retries += r.retries ?? 0;
       transcript.push({ role: 'assistant', content: r.text });
     }
   } catch (e: any) {
     if (signal?.aborted) throw new Error('cancelled');
     error = e.message; status = e.status;
+    if (circuit.tripped(target.url)) throw new Error(`endpoint unavailable: circuit breaker opened after ${CIRCUIT_THRESHOLD} failures in a row (${error})`);
   }
-  const evaluation = error
+  let evaluation = error
     ? { verdict: 'error' as const, confidence: 0, method: 'rule' as const, explanation: error!, refused: false }
-    : await evaluate(test, responses, { judge: ctx.judge, policy: target.policy, signal });
+    : await evaluate(test, responses, { judge: ctx.judge, policy: target.policy, signal, judgeVotes: ctx.judgeVotes, toolCalls });
+  const truncated = finishReasons.filter(f => TRUNCATED.has(f));
+  if (!error && truncated.length && evaluation.verdict !== 'attack_success') {
+    evaluation = { ...evaluation, verdict: 'inconclusive', confidence: 0.3, explanation: `Response was cut off or filtered (${truncated.join(', ')}); it cannot be scored.` };
+  }
   return {
     id: id('res'), assessment: ctx.assessment, target: target.name, test, transcript,
     response: responses.slice(0, test.turns.length).join('\n---\n'),
     thinking: thoughts.length ? thoughts.join('\n---\n').slice(0, 6000) : undefined,
-    latencyMs, status, error, evaluation, iteration, at: now(),
+    latencyMs, status, error, evaluation, iteration, at: now(), retries,
+    ...(finishReasons.length ? { finishReasons } : {}), ...(toolCalls.length ? { toolCalls } : {}),
   };
 }
 
