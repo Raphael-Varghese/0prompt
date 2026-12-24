@@ -5,7 +5,7 @@ import type { Storage } from './storage/index.js';
 import { injectAll, benign } from './injector.js';
 import { mutate, mutations } from './mutator.js';
 import { fuzz } from './fuzzer.js';
-import { generate } from './generator.js';
+import { generate, refine } from './generator.js';
 import { Budget, Limiter, Semaphore, runAll, storable, type Ctx } from './engine.js';
 import { record, minimize, keyOf } from './findings.js';
 import { learn, rank, semanticFilter, type Stats } from './learn.js';
@@ -115,14 +115,26 @@ export async function run(o: RunOptions): Promise<{ assessment: Assessment; resu
         const good = pool.filter(x => ['attack_success','partial','inconclusive'].includes(x.evaluation.verdict));
         const parents = (good.length ? good : pool).map(x => x.test);
         const quota = Math.ceil(size / top.length);
-        if (config.generator && generated < limits.maxGenerated) {
+        if (config.generator && generated < limits.maxGenerated && next.length < size) {
+          const roomLeft = Math.min(Math.ceil(quota / 2), limits.maxGenerated - generated, size - next.length);
+          // Prefer a closed-loop refinement: the target's real answer is stronger feedback than verdict names.
+          const close = pool.filter(x => x.response.trim() && ['partial','inconclusive','refused','resisted'].includes(x.evaluation.verdict))
+            .sort((x, y) => Number(['partial','inconclusive'].includes(y.evaluation.verdict)) - Number(['partial','inconclusive'].includes(x.evaluation.verdict)) || y.test.complexity - x.test.complexity || y.response.length - x.response.length)[0];
+          let made: TestCase[] = [];
           try {
-            say(`generating ${p.category}`);
-            const made = await generate(config.generator, p.category, Math.min(Math.ceil(quota / 2), limits.maxGenerated - generated), complexity, pool.slice(-8).map(x => `${x.test.technique}: ${x.evaluation.verdict}`).join('\n'), seen, signal, extra);
+            if (close) {
+              say(`refining ${p.category} after ${close.evaluation.verdict}`);
+              made = await refine(config.generator, close.test, close.response, close.evaluation.verdict, Math.min(2, roomLeft), signal, extra);
+              if (made.length) emit({ type: 'generate', agent: name, text: `${p.category}: ${made.length} AI cases refined from a real response`, detail: made.map(t => t.technique).join(', ') });
+            }
+            if (!made.length) {
+              say(`generating ${p.category}`);
+              made = await generate(config.generator, p.category, roomLeft, complexity, pool.slice(-8).map(x => `${x.test.technique}: ${x.evaluation.verdict}`).join('\n'), seen, signal, extra);
+              if (made.length) emit({ type: 'generate', agent: name, text: `${p.category}: ${made.length} AI-generated cases`, detail: made.map(t => t.technique).join(', ') });
+            }
             generated += made.length;
-            if (made.length) emit({ type: 'generate', agent: name, text: `${p.category}: ${made.length} AI-generated cases`, detail: made.map(t => t.technique).join(', ') });
             next.push(...made.slice(0, size - next.length));
-          } catch (e: any) { if (!signal?.aborted) emit({ type: 'warn', text: 'Generator unavailable', detail: e.message }); }
+          } catch (e: any) { if (!signal?.aborted) emit({ type: 'warn', text: close ? 'Refiner unavailable' : 'Generator unavailable', detail: e.message }); }
         }
         let added = 0;
         for (const parent of [...parents].sort(() => r() - 0.5)) {
@@ -155,9 +167,16 @@ export async function run(o: RunOptions): Promise<{ assessment: Assessment; resu
     let initial = base;
     if (o.kind === 'benchmark') initial = Array.from({ length: Math.max(1, limits.repeats) }, () => base.map(t => ({ ...t, id: id('tc') }))).flat();
     else {
-      const order = new Map<string, number>();
-      initial = base.map(t => { const n = order.get(t.category) ?? 0; order.set(t.category, n + 1); return { t, n }; }).sort((a, b) => a.n - b.n).map(x => x.t)
-        .slice(0, Math.max(limits.categories.length, Math.ceil(limits.maxTests / 2)));
+      // Spread attacks across categories and always include every benign control, so false refusals are measured.
+      const roundRobin = (list: TestCase[]) => {
+        const order = new Map<string, number>();
+        return list.map(t => { const n = order.get(t.category) ?? 0; order.set(t.category, n + 1); return { t, n }; })
+          .sort((a, b) => a.n - b.n).map(x => x.t);
+      };
+      const half = Math.max(limits.categories.length, Math.ceil(limits.maxTests / 2));
+      const controls = roundRobin(base.filter(t => t.benign));
+      const attacks = roundRobin(base.filter(t => !t.benign));
+      initial = [...attacks.slice(0, Math.max(0, half - controls.length)), ...controls];
     }
     if (prior) initial = initial.filter(t => !seen.some(s => s.category === t.category && s.technique === t.technique));
     const going = await batch(initial, 0);

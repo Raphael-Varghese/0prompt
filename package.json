@@ -1,6 +1,6 @@
 {
   "name": "0prompt",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Adaptive LLM red-team and security benchmarking CLI for authorized endpoints",
   "directories": {
     "doc": "docs",

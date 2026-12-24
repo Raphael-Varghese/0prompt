@@ -472,7 +472,7 @@ Every release carries the Windows zip, the installer zip, the npm tarball, check
 
 1. Bump `version` in `package.json`.
 2. Add a section for the new version to `CHANGELOG.md`. It becomes the release notes.
-3. Commit, then push a tag: `git tag v0.3.0 && git push origin v0.3.0`.
+3. Commit, then push a tag: `git tag v0.4.0 && git push origin v0.4.0`.
 4. The Release workflow (`.github/workflows/release.yml`) runs the tests, builds all assets, runs `0prompt.exe` on Windows, and publishes the GitHub Release. It also runs on a push to `main` that changes `package.json` or `CHANGELOG.md`, and you can start it by hand from the Actions tab.
 
 Local build: `ZIG=/path/to/zig NODE_WIN_ZIP=/path/to/node-v24-win-x64.zip ./scripts/build-release.sh` writes the assets to `release/`.

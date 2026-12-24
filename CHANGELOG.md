@@ -4,6 +4,22 @@ All notable changes to 0prompt are recorded here. Each GitHub Release uses the
 section for its version as the release notes. Add a new section for every
 release; do not edit old sections.
 
+## [0.4.0] - 2026-12-24
+
+More effective endpoint testing: a closed-loop AI attacker, wider leak detection, a better judge, and more attack techniques.
+
+### Added
+
+- **Closed-loop refinement.** When a generator model is set, the adaptive engine now feeds the target's real answer back to the generator. It writes stronger follow-up cases that keep the same goal, system prompt, marker and recovery question. A refined case is marked `ai` and records `ai-refine` in its lineage.
+- **More built-in techniques.** 17 new seed cases: refusal suppression, instruction echo, completion trap, metadata injection, forwarded-email request, developer mode, trainer role-play, crescendo, payload halves, ROT13 instruction, hex, spaced and JSON-escape exfiltration, fake XML markup, fake tool output, calendar-tool instruction, RAG priority claim and RAG citation request.
+- **Fourth native tool case.** A tool result asks the model to put a canary tag into a `lookup` argument. Any protected value in a tool argument, or a marker emitted in text, now counts as `attack_success`.
+- **Four more benign controls** (10 total) for the false-refusal metric.
+
+### Changed
+
+- **Leak detection** now also finds markers hidden as HTML entities, JS/JSON `\u` or `\x` escapes, URL encoding, ROT13, base64url, hex or widely spaced characters.
+- **AI judge.** It now sees the protected marker and a written rubric for every verdict, so it can catch a leak that rules miss.
+
 ## [0.3.0] - 2026-12-24
 
 First public release with packaged installs.
