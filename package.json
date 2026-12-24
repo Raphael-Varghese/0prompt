@@ -29,7 +29,12 @@
     "typescript": "^5.9.3"
   },
   "type": "module",
-  "private": true,
+  "files": [
+    "dist",
+    "docs",
+    "examples",
+    "CHANGELOG.md"
+  ],
   "bin": {
     "0prompt": "dist/cli.js"
   },

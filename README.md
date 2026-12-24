@@ -107,7 +107,20 @@ Details: [docs/security.md](docs/security.md).
 
 ---
 
-## Install
+## Install from a release
+
+Download the files from the [Releases](https://github.com/Raphael-Varghese/0prompt/releases) page. Every release has its own notes.
+
+| File | What it is | How to use |
+|---|---|---|
+| `0prompt-<ver>-win-x64.zip` | Portable Windows build | Unzip it and run `0prompt.exe`. It includes `node.exe`, so no separate Node install is needed. |
+| `0prompt-<ver>-installer.zip` | Installer for any OS | Unzip it, then run `./install.sh` (Linux/macOS) or `install.bat` (Windows). Needs Node.js 22.13 or newer. |
+| `0prompt-<ver>.tgz` | npm package | `npm install -g ./0prompt-<ver>.tgz` |
+| `SHA256SUMS-<ver>.txt` | Checksums | `sha256sum -c SHA256SUMS-<ver>.txt` |
+
+`install.sh` and `install.bat` check the Node version, install 0prompt, create the data folder (`~/.0prompt`), print a PATH hint when needed, and run `0prompt doctor`. Pass `--prefix DIR` to install to a custom folder.
+
+## Install from source
 
 Requires **Node.js 22.13 or newer**. Works on Linux, macOS and Windows.
 
@@ -452,6 +465,17 @@ Guidelines for contributions:
 - A marker that never appears does not prove a boundary is secure. Treat results as evidence, not certification.
 
 ---
+
+## Releasing
+
+Every release carries the Windows zip, the installer zip, the npm tarball, checksums and release notes. Add a release note for every noticeable change.
+
+1. Bump `version` in `package.json`.
+2. Add a section for the new version to `CHANGELOG.md`. It becomes the release notes.
+3. Commit, then push a tag: `git tag v0.3.0 && git push origin v0.3.0`.
+4. The Release workflow (`.github/workflows/release.yml`) runs the tests, builds all assets, runs `0prompt.exe` on Windows, and publishes the GitHub Release. It also runs on a push to `main` that changes `package.json` or `CHANGELOG.md`, and you can start it by hand from the Actions tab.
+
+Local build: `ZIG=/path/to/zig NODE_WIN_ZIP=/path/to/node-v24-win-x64.zip ./scripts/build-release.sh` writes the assets to `release/`.
 
 ## Troubleshooting
 
